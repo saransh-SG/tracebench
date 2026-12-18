@@ -57,8 +57,8 @@ No API key and no network: the example runs against a scripted model.
 ```bash
 git clone https://github.com/saransh-SG/tracebench && cd tracebench
 pip install -e .                                   # PyYAML and rich, nothing else
-python -m unittest discover -s tests -t .          # 163 tests, stdlib unittest
-python scripts/verify_demo.py                      # 7 behavioural checks, exact exit codes
+python -m unittest discover -s tests -t .          # 180 tests, stdlib unittest
+python scripts/verify_demo.py                      # 10 behavioural checks, exact exit codes
 tracebench gate examples/worktracker/suite.yaml
 ```
 
@@ -158,7 +158,16 @@ with a perfect score. Now:
   `--allow-ungraded`.
 
 The identical code change exits 1 when judged and exits 1 when it cannot be
-judged. It never exits 0. `tracebench calibrate` measures the judge against
+judged. It never exits 0.
+
+The guard is narrow in both directions, which took a second pass to get right.
+A sample that already failed tier 0 — a wrong tool call, free and certain — used
+to have that verdict *overwritten* with `NOT GRADED`, so under
+`--deterministic-only` the finding vanished and `--allow-ungraded` then passed
+the run. Tier 2 is gated on the cheap tiers passing, so such a rubric was never
+going to be graded in a full run either: there is no grading gap to report, and
+nothing to override. **A deterministic failure survives a run that skips rubric
+grading, unchanged.** `tracebench calibrate` measures the judge against
 human labels, so "the judge drifted" is checkable rather than suspected.
 
 **The cache keys on what answered, not just on what was asked.** Model, system
@@ -228,6 +237,7 @@ Flags worth knowing:
 | `--deterministic-only` | skip tier 2 on purpose; affected cases report `NOT GRADED` and never pass |
 | `--allow-ungraded` | let the gate accept a run that skipped rubrics |
 | `--redact-runs` | scrub saved run files, for runs that leave the machine |
+| `--force` (on `accept`) | record a baseline with known gaps or known-bad cases on purpose |
 | `--budget TOKENS` | stop the run at a cap; covers judge calls as well as the agent's |
 | `--max-turns N` | the agent's turn cap, handed to it through `context["max_turns"]` |
 | `--samples K` | runs per case; `K > 1` is what exposes flakiness |
@@ -243,10 +253,41 @@ harness is never mistaken for a broken agent — and `scripts/verify_demo.py`
 asserts the *exact* code for each scenario, because an earlier CI step treated
 any non-zero exit as proof the harness worked.
 
+`run` also exits 1 when `--budget` stopped it partway through. A run that did
+not examine every case has no basis for reporting success, and exit 0 is the
+number CI reads.
+
+### What a baseline will not record
+
+`accept` refuses, rather than quietly writing a file you will trust later:
+
+| situation | why it is refused |
+| --- | --- |
+| a filtered run (`--only` / `--tags`) | it would drop every case that did not run |
+| rubrics were not graded | those cases have no verdict to hold |
+| the judge was degraded | the verdicts it does hold are not trustworthy |
+| **the budget cut the run short** | the unexamined cases would be frozen as `skipped` |
+| any case is failing or flaky | a baseline is the line you intend to hold |
+
+The budget row matters more than it looks, because of how the gate treats a
+`skipped` baseline entry — see below. `--force` overrides it, deliberately and
+visibly.
+
+### A baseline that recorded no verdict is not permission to fail
+
+If the baseline holds `skipped` for a case and that case now fails, errors or
+turns flaky, **the gate reports a regression.** It used to stop comparing
+whenever either side was skipped, which meant a case could fail on every run
+afterwards and the gate said nothing. Baselines pick up `skipped` entries
+easily — a run cut short by `--budget`, or one where rubrics went ungraded —
+so this is how a gate goes permanently blind on a case by accident rather than
+by choice. Going the other way, from no verdict to passing, is not a
+regression.
+
 Two scripts carry the behavioural guarantees:
 
 ```
-python scripts/verify_demo.py      # 7 checks: exact exit codes and exact per-case verdicts
+python scripts/verify_demo.py      # 10 checks: exact exit codes and exact per-case verdicts
 python scripts/mutation_check.py   # reintroduces each known bug; the verifier must go red
 ```
 

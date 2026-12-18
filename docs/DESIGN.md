@@ -113,6 +113,15 @@ the worked example's seven cases never reach it at all.
 Neither may read as a pass — this project shipped with that edge resolving to
 "pass", and it is the reason the diagram is drawn at all.
 
+**`NOT GRADED` is reachable only from the `ok` path.** Which is to say: a
+sample that failed tier 0 or tier 1 keeps that verdict, and the ungraded rubric
+is not reported at all, because tier 2 was never going to run for it. Worth
+pointing at, because the diagram was drawn before the code agreed with it — the
+ungraded branch overwrote the sample's status unconditionally, so a tier-0
+violation came back as `skipped` and `--allow-ungraded` then passed the run.
+The picture was right and the code was wrong, which is a good argument for
+drawing the picture.
+
 **Disagreement between samples is its own verdict.** `flaky` is a third state
 that fails the gate, not a pass with an asterisk.
 
@@ -377,6 +386,9 @@ asserting it happens.
 | judge provider down | rubrics `NOT GRADED`, run degraded, gate fails (exit 1) | absence of evidence, never a silent pass |
 | no judge configured, suite has rubrics | setup error before the run starts (exit 2) | grading less than the suite asks for is the one thing this must not do silently |
 | rubric grading skipped on purpose | `NOT GRADED`, labelled deliberate, gate fails unless `--allow-ungraded` | intent is visible; the result still is not a pass |
+| a case fails tier 0 *and* carries a rubric, grading off | stays `fail`; no ungraded rubric is reported | the cheap tiers already decided; a full run would not have graded it either |
+| `--budget` stops the run partway | `run` exits 1; `gate` refuses; `accept` refuses without `--force` | a run that examined only some cases cannot report success |
+| baseline recorded `skipped` for a case that now fails | regression, named | a baseline that never graded a case is not permission for it to fail |
 | judge returns garbage | that vote discarded; all votes bad → degraded | never guess a verdict |
 | judge drifts after a model upgrade | `tracebench calibrate` fails below the agreement floor | otherwise invisible, and it re-grades history |
 | agent raises | that sample is `error`, with the exception on the trace | one broken case must not end the run |
@@ -390,6 +402,27 @@ asserting it happens.
 | suite file has a typo | parse error naming the exact path | silently skipping an assertion is the worst outcome |
 | baseline is stale | fingerprint mismatch warns; shared cases still compared | a changed suite is normal, so this warns rather than blocks |
 | sqlite row corrupt | reads as a cache miss | not worth failing a run over |
+
+## How a gate goes blind
+
+Three behaviours, each defensible alone, that composed into a gate which could
+not fail on a case:
+
+1. `--budget` stops a run partway through. The cases it never reached have no
+   verdict, so they are `skipped`.
+2. `accept` wrote that run to the baseline, recording `skipped` for them.
+3. The gate's comparison loop returned early whenever either side was skipped.
+
+After which those cases could fail, error or flake on every run forever and the
+gate reported nothing — and the run that caused it exited 0, so nobody looked.
+Nothing here was a dramatic bug; it was three reasonable local decisions whose
+composition was absurd.
+
+All three now refuse: `run` exits 1 on truncation, `accept` refuses to freeze
+the gaps, and a non-passing case against a `skipped` baseline entry is a
+regression. The redundancy is deliberate — the mutation check showed that a
+guard which only ever fires alongside another guard is a guard nobody has
+verified.
 
 ## Cost
 
