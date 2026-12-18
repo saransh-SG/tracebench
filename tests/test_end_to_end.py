@@ -27,15 +27,19 @@ def execute(script_name: str, *, samples: int = 3, cache_dir: str | None = None,
     suite = load_suite(EXAMPLE / "suite.yaml")
     agent = load_agent(suite.target, search_paths=[str(HERE)])
     provider = MockProvider.from_file(EXAMPLE / script_name)
+    judge_provider = MockProvider.from_file(EXAMPLE / "judge.mock.yaml")
     if cache_dir:
-        provider = CachingProvider(provider, ResponseCache(Path(cache_dir) / "c.db"))
-    judge = Judge(MockProvider.from_file(EXAMPLE / "judge.mock.yaml"), suite.judge)
+        db = Path(cache_dir) / "c.db"
+        provider = CachingProvider(provider, ResponseCache(db))
+        judge_provider = CachingProvider(judge_provider, ResponseCache(db))
+    judge = Judge(judge_provider, suite.judge)
     runner = Runner(suite, agent, provider, judge=judge,
                     config=RunConfig(samples=samples, concurrency=concurrency))
     try:
         return suite, runner.run()
     finally:
         provider.close()
+        judge_provider.close()
 
 
 class TestBaselineBehaviour(unittest.TestCase):
@@ -119,7 +123,19 @@ class TestCachingDoesNotChangeOutcomes(unittest.TestCase):
             _, warm = execute("mock.yaml", cache_dir=d)
             self.assertEqual(cold.score, warm.score)
             self.assertGreater(warm.usage.cache_hits, 0)
-            self.assertEqual(warm.usage.requests, 0, "a warm run should make no fresh model calls")
+            self.assertEqual(
+                warm.usage.requests, 0,
+                "a warm run should make no fresh model calls -- agent AND judge",
+            )
+            # The cold run already dedupes within itself: the three samples of a
+            # case produce identical judge requests, so 24 of its 36 judge calls
+            # are served from the cache it is still filling. The invariant is
+            # therefore against total calls, not against fresh ones.
+            self.assertEqual(
+                warm.usage.cache_hits,
+                cold.usage.requests + cold.usage.cache_hits,
+                "every call the cold run made should be served from cache on the warm run",
+            )
 
     def test_a_cache_warmed_by_the_baseline_cannot_green_the_regressed_script(self):
         with tempfile.TemporaryDirectory() as d:
