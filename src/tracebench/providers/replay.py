@@ -38,9 +38,21 @@ class ReplayProvider(Provider):
         self.model = model
         self.hits = 0
         self.misses = 0
-        self._fingerprint = hashlib.sha256(
-            "|".join(sorted(entries)).encode()
-        ).hexdigest()[:16]
+        # The *answers* have to be in here, not only the questions. Keyed on
+        # request keys alone, two cassettes recorded from the same prompts were
+        # indistinguishable, so a shared cache served the first cassette's
+        # replies for the second -- which is precisely how a cassette recorded
+        # before a change would hide the change. See
+        # tests/test_cache.py::test_two_cassettes_with_identical_request_keys.
+        digest = hashlib.sha256()
+        for key in sorted(entries):
+            digest.update(key.encode())
+            digest.update(b"\x00")
+            digest.update(
+                json.dumps(entries[key].get("response"), sort_keys=True, default=str).encode()
+            )
+            digest.update(b"\x1e")
+        self._fingerprint = digest.hexdigest()[:16]
 
     @property
     def fingerprint(self) -> str:

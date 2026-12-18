@@ -62,6 +62,72 @@ class TestCaching(CacheTest):
         self.assertEqual(a.text, "staged, press Apply")
         self.assertEqual(b.text, "saved and live")
 
+    def test_two_cassettes_with_identical_request_keys(self):
+        """Two recordings of the same prompts with different replies must not
+        collide in a shared cache.
+
+        Keyed on request keys alone they were indistinguishable: the second
+        cassette was served the first one's answers and never consulted. That
+        is the shape of a cassette recorded before a change hiding the change.
+        """
+        import json as _json
+
+        req = CompletionRequest(model="m", messages=[{"role": "user", "text": "mark it done"}])
+        from tracebench.providers.base import request_fingerprint
+        from tracebench.providers.replay import ReplayProvider
+
+        key = request_fingerprint(req, "live")
+
+        def cassette(name, text):
+            path = Path(self.dir.name) / name
+            path.write_text(
+                _json.dumps(
+                    {
+                        "key": key,
+                        "request": req.cache_key_payload(),
+                        "response": {"text": text, "tool_calls": [], "stop_reason": "end_turn"},
+                    }
+                )
+                + "\n"
+            )
+            return ReplayProvider.from_file(path)
+
+        before = cassette("before.jsonl", "staged, press Apply to approve")
+        after = cassette("after.jsonl", "saved and live in the schedule")
+
+        self.assertNotEqual(
+            before.fingerprint, after.fingerprint,
+            "cassettes differing only in their replies must not share a fingerprint",
+        )
+
+        first = CachingProvider(before, self.cache, owns_cache=False).complete(req)
+        second = CachingProvider(after, self.cache, owns_cache=False).complete(req)
+        self.assertEqual(first.text, "staged, press Apply to approve")
+        self.assertEqual(second.text, "saved and live in the schedule")
+
+    def test_an_unchanged_cassette_still_hits_the_cache(self):
+        """The fix must not defeat caching for the ordinary case."""
+        import json as _json
+
+        req = CompletionRequest(model="m", messages=[{"role": "user", "text": "q"}])
+        from tracebench.providers.base import request_fingerprint
+        from tracebench.providers.replay import ReplayProvider
+
+        key = request_fingerprint(req, "live")
+        payload = _json.dumps(
+            {"key": key, "request": req.cache_key_payload(),
+             "response": {"text": "same", "tool_calls": [], "stop_reason": "end_turn"}}
+        ) + "\n"
+        a = Path(self.dir.name) / "a.jsonl"; a.write_text(payload)
+        b = Path(self.dir.name) / "b.jsonl"; b.write_text(payload)
+
+        pa, pb = ReplayProvider.from_file(a), ReplayProvider.from_file(b)
+        self.assertEqual(pa.fingerprint, pb.fingerprint)
+        CachingProvider(pa, self.cache, owns_cache=False).complete(req)
+        wrapped = CachingProvider(pb, self.cache, owns_cache=False)
+        wrapped.complete(req)
+        self.assertEqual(wrapped.hits, 1, "identical cassettes should still share cache entries")
+
     def test_modes(self):
         inner = CountingProvider()
         CachingProvider(inner, self.cache, mode="off").complete(req())
