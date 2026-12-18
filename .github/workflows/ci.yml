@@ -18,11 +18,15 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      # The suite is stdlib-only on purpose: it must run from a bare clone.
-      - name: Unit tests, nothing installed
-        run: python -m unittest discover -s tests -t . -v
-
       - run: pip install -e .
+
+      # The test suite needs no test framework -- stdlib unittest, no pytest.
+      # It does need the two runtime dependencies, which the install above
+      # provides. An earlier version of this file ran the tests before the
+      # install and passed only because the machine it was written on had
+      # PyYAML and rich as system packages.
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
 
       - name: The worked example holds its baseline
         run: tracebench gate examples/worktracker/suite.yaml --markdown "$GITHUB_STEP_SUMMARY"

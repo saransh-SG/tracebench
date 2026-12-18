@@ -1,9 +1,12 @@
 """Test package.
 
-Puts ``src`` and the repo root on the import path so the suite runs from a
-bare clone with nothing installed:
+Puts ``src`` and the repo root on the import path so the suite runs against a
+checkout without installing the package:
 
     python -m unittest discover -s tests -t .
+
+PyYAML and rich still have to be present -- they are runtime dependencies, not
+test ones. There is no test framework to install: these are stdlib unittest.
 """
 
 import pathlib

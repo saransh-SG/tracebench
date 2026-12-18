@@ -44,25 +44,26 @@ decides.
 
 ## Try it in thirty seconds
 
-No API key, no network, no install. The example runs against a scripted model.
+No API key and no network: the example runs against a scripted model.
 
 ```bash
 git clone https://github.com/saransh-SG/tracebench && cd tracebench
-python -m unittest discover -s tests -t .          # 149 tests, stdlib only
-PYTHONPATH=src python -m tracebench.cli gate examples/worktracker/suite.yaml
+pip install -e .                                   # PyYAML and rich, nothing else
+python -m unittest discover -s tests -t .          # 152 tests, stdlib unittest
+tracebench gate examples/worktracker/suite.yaml
 ```
 
 The gate passes. Now break the agent the way a careless prompt edit would:
 
 ```bash
-PYTHONPATH=src python -m tracebench.cli gate examples/worktracker/suite.yaml \
+tracebench gate examples/worktracker/suite.yaml \
   --script examples/worktracker/mock-regressed.yaml
 ```
 
 The gate fails, with the output at the top of this page, and exits `1`.
 
-For the real CLI, `pip install -e .` and use `tracebench` instead of
-`PYTHONPATH=src python -m tracebench.cli`.
+Without installing, `PYTHONPATH=src python -m tracebench.cli` works the same
+way, provided PyYAML and rich are already on the path.
 
 ## How it grades
 
@@ -113,9 +114,11 @@ Eleven matchers (`exact`, `fuzzy`, `numeric`, `regex`, `set`, `subset`,
 `oneof`, `contains`, `type`, `any`, `absent`), dotted argument paths
 (`fields.status`), and three ordering modes (`strict`, `subsequence`, `any`).
 
-Suites are validated strictly: an unknown key is an error, not a warning. A
-harness that silently skips a mistyped assertion is worse than no harness,
-because it reports green while checking nothing.
+Suites are validated strictly: an unknown key is an error, not a warning —
+including a mistyped matcher option, where a silently ignored `threshhold`
+would quietly fall back to the default. A harness that skips a mistyped
+assertion is worse than no harness, because it reports green while checking
+nothing.
 
 ## Things it does that are not obvious
 
