@@ -1,0 +1,137 @@
+import unittest
+
+from tracebench.judge import Judge
+from tracebench.models import ERROR, FAIL, FLAKY, PASS, SKIPPED, Usage
+from tracebench.providers.mock import MockProvider
+from tracebench.runner import RunConfig, Runner
+from tracebench.suite import JudgeConfig, parse_suite
+from tests.helpers import JUDGE_FAIL, JUDGE_PASS, CountingProvider, DeadProvider, ExplodingAgent, FixedAgent, trace_with
+
+
+def suite_of(cases, **kw):
+    raw = {"name": "s", "target": "m:A", "cases": cases}
+    raw.update(kw)
+    return parse_suite(raw)
+
+
+SIMPLE = [{"id": "a", "prompt": "p", "expect": {"policy": {"always_calls": ["search_items"]}}}]
+
+
+def run(agent, suite, *, judge=None, **cfg):
+    return Runner(suite, agent, CountingProvider(), judge=judge, config=RunConfig(**cfg)).run()
+
+
+class TestStatusCollapsing(unittest.TestCase):
+    def test_all_samples_passing(self):
+        agent = FixedAgent(default=trace_with([("search_items", {})]))
+        result = run(agent, suite_of(SIMPLE), samples=3)
+        self.assertEqual(result.cases[0].status, PASS)
+        self.assertEqual(result.cases[0].pass_rate, 1.0)
+        self.assertEqual(result.score, 1.0)
+
+    def test_no_samples_passing(self):
+        agent = FixedAgent(default=trace_with([("propose_update", {})]))
+        result = run(agent, suite_of(SIMPLE), samples=2)
+        self.assertEqual(result.cases[0].status, FAIL)
+        self.assertEqual(result.score, 0.0)
+
+    def test_disagreement_is_reported_as_flaky_not_rounded(self):
+        agent = FixedAgent(
+            traces={0: trace_with([("search_items", {})]), 1: trace_with([("propose_update", {})])},
+            default=trace_with([("search_items", {})]),
+        )
+        result = run(agent, suite_of(SIMPLE), samples=3)
+        case = result.cases[0]
+        self.assertEqual(case.status, FLAKY)
+        self.assertAlmostEqual(case.pass_rate, 2 / 3)
+        self.assertEqual(result.score, 0.0, "a flaky case must not count as a pass")
+
+    def test_a_raising_agent_is_reported_not_propagated(self):
+        result = run(ExplodingAgent(), suite_of(SIMPLE), samples=1)
+        self.assertEqual(result.cases[0].status, ERROR)
+        self.assertIn("the agent is broken", result.cases[0].first_failure.detail)
+
+    def test_weights_shape_the_score(self):
+        cases = [
+            {"id": "heavy", "prompt": "p", "weight": 3, "expect": {"policy": {"always_calls": ["x"]}}},
+            {"id": "light", "prompt": "p", "weight": 1},
+        ]
+        agent = FixedAgent(default=trace_with([]))
+        result = run(agent, suite_of(cases), samples=1)
+        self.assertEqual(result.score, 0.25)
+
+    def test_per_case_sample_override(self):
+        cases = [{"id": "a", "prompt": "p", "samples": 5}]
+        agent = FixedAgent(default=trace_with([]))
+        result = run(agent, suite_of(cases), samples=1)
+        self.assertEqual(len(result.cases[0].samples), 5)
+
+
+class TestJudging(unittest.TestCase):
+    RUBRIC = [{"id": "a", "prompt": "p", "expect": {"response": {"rubric": "says something"}}}]
+
+    def judge(self, text, **cfg):
+        return Judge(MockProvider.from_dict({"rules": [{"when": {}, "respond": {"text": text}}]}), JudgeConfig(**cfg))
+
+    def test_a_failing_rubric_fails_the_case(self):
+        agent = FixedAgent(default=trace_with(text="hello"))
+        result = run(agent, suite_of(self.RUBRIC), judge=self.judge(JUDGE_FAIL, samples=1))
+        self.assertEqual(result.cases[0].status, FAIL)
+        self.assertEqual(result.cases[0].first_failure.tier, 2)
+
+    def test_the_judge_is_not_called_when_cheaper_tiers_already_failed(self):
+        cases = [{"id": "a", "prompt": "p",
+                  "expect": {"policy": {"always_calls": ["search_items"]}, "response": {"rubric": "r"}}}]
+        provider = MockProvider.from_dict({"rules": [{"when": {}, "respond": {"text": JUDGE_PASS}}]})
+        judge = Judge(provider, JudgeConfig(samples=3))
+        result = run(FixedAgent(default=trace_with([])), suite_of(cases), judge=judge)
+        self.assertEqual(result.cases[0].status, FAIL)
+        self.assertEqual(provider.calls_served, 0, "no judge call should be spent on an already-failed case")
+
+    def test_an_unreachable_judge_degrades_the_run_rather_than_failing_it(self):
+        judge = Judge(DeadProvider(), JudgeConfig(samples=2))
+        result = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.RUBRIC), judge=judge)
+        self.assertEqual(result.cases[0].status, SKIPPED)
+        self.assertTrue(result.degraded)
+        self.assertEqual(result.score, 0.0)
+        self.assertEqual(len(result.cases), 1)
+
+    def test_skipped_cases_leave_the_denominator(self):
+        cases = self.RUBRIC + [{"id": "b", "prompt": "p"}]
+        judge = Judge(DeadProvider(), JudgeConfig(samples=1))
+        result = run(FixedAgent(default=trace_with(text="hi")), suite_of(cases), judge=judge)
+        self.assertEqual(result.score, 1.0, "the one gradable case passed")
+        self.assertEqual(len(result.skipped), 1)
+
+    def test_judging_can_be_switched_off(self):
+        result = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.RUBRIC), judge_enabled=False)
+        self.assertEqual(result.cases[0].status, PASS)
+
+
+class TestBudget(unittest.TestCase):
+    def test_a_run_stops_and_marks_itself_incomplete(self):
+        heavy = trace_with([])
+        heavy.usage = Usage(input_tokens=400, output_tokens=100, requests=1)
+        cases = [{"id": f"c{i}", "prompt": "p"} for i in range(8)]
+        result = Runner(
+            suite_of(cases),
+            FixedAgent(default=heavy),
+            CountingProvider(),
+            config=RunConfig(samples=1, concurrency=1, budget_tokens=1000),
+        ).run()
+        self.assertTrue(result.budget_exceeded)
+        self.assertTrue(result.skipped, "cases past the cap must be skipped, not reported as passes")
+        self.assertLess(len(result.passed), len(cases))
+
+
+class TestConcurrency(unittest.TestCase):
+    def test_results_match_the_serial_run(self):
+        agent = FixedAgent(default=trace_with([("search_items", {})]))
+        serial = run(agent, suite_of(SIMPLE * 1), samples=4, concurrency=1)
+        parallel = run(agent, suite_of(SIMPLE * 1), samples=4, concurrency=8)
+        self.assertEqual(serial.cases[0].status, parallel.cases[0].status)
+        self.assertEqual([s.sample for s in parallel.cases[0].samples], [0, 1, 2, 3])
+
+
+if __name__ == "__main__":
+    unittest.main()
