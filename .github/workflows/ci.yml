@@ -20,27 +20,35 @@ jobs:
 
       - run: pip install -e .
 
-      # The test suite needs no test framework -- stdlib unittest, no pytest.
-      # It does need the two runtime dependencies, which the install above
-      # provides. An earlier version of this file ran the tests before the
-      # install and passed only because the machine it was written on had
-      # PyYAML and rich as system packages.
+      # No test framework to install -- stdlib unittest. The two runtime
+      # dependencies come from the install above. An earlier version of this
+      # file ran the tests first and claimed they needed no install; that
+      # passed only because the machine it was written on had PyYAML and rich
+      # as system packages.
       - name: Unit tests
         run: python -m unittest discover -s tests -t . -v
 
-      - name: The worked example holds its baseline
-        run: tracebench gate examples/worktracker/suite.yaml --markdown "$GITHUB_STEP_SUMMARY"
-
-      # Proves the harness still catches what it is for. A green run here
-      # would mean the gate has stopped working, so the step is inverted.
-      - name: A known regression is still caught
-        run: |
-          if tracebench gate examples/worktracker/suite.yaml \
-               --script examples/worktracker/mock-regressed.yaml --no-save; then
-            echo "::error::the regressed script passed the gate; the harness is broken"
-            exit 1
-          fi
-          echo "regression caught, as expected"
+      # Asserts exact exit codes and exact per-case verdicts. This replaced an
+      # `if gate; then fail; fi` step, which counted ANY non-zero exit as
+      # "the regression was caught" -- so a typo, a missing file or an import
+      # error (exit 2) all read as success. A broken harness looked like a
+      # working one.
+      - name: Showcase behaviour, exact exit codes and verdicts
+        run: python scripts/verify_demo.py
 
       - name: Suites parse and their targets import
         run: tracebench validate examples/worktracker/suite.yaml --check-target
+
+  mutation:
+    # Asks whether the checks above can fail at all: reintroduces each known bug
+    # in a throwaway copy and requires the verifier to go red for every one. A
+    # surviving mutation means some check is guarding nothing.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Known bugs are still caught when reintroduced
+        run: python scripts/mutation_check.py
