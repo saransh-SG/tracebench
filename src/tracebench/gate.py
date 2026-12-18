@@ -231,6 +231,24 @@ def compare(baseline: Baseline, run: RunResult, config: GateConfig | None = None
                 )
             continue
 
+        if before == SKIPPED and case.status not in (PASS, SKIPPED):
+            # A baseline that recorded no verdict is an absence of evidence, not
+            # permission to fail. This used to fall into the branch below, which
+            # `continue`s before comparing anything -- so a case marked
+            # `skipped` in the baseline could fail or error on every run
+            # afterwards and the gate would report nothing at all. Baselines
+            # acquire `skipped` entries easily (a run cut short by --budget, or
+            # one where rubrics were not graded), which is how a gate goes
+            # permanently blind on a case by accident rather than by choice.
+            report.regressions.append(delta)
+            report.ok = False
+            report.reasons.append(
+                f"{case.case_id!r} is {case.status}, and the baseline recorded no verdict for it "
+                f"(it was skipped when the baseline was written) -- a case the baseline never "
+                f"graded is not a case that is allowed to fail"
+            )
+            continue
+
         if case.status == SKIPPED or before == SKIPPED:
             delta.note = "not graded in one of the two runs"
             report.not_graded.append(delta)
