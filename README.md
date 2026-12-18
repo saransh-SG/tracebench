@@ -1,5 +1,7 @@
 # tracebench
 
+[![ci](https://github.com/saransh-SG/tracebench/actions/workflows/ci.yml/badge.svg)](https://github.com/saransh-SG/tracebench/actions/workflows/ci.yml)
+
 A regression harness for tool-calling agents. It grades **trajectories**, not prose.
 
 ```
