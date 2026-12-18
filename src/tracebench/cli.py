@@ -184,7 +184,16 @@ def cmd_run(args) -> int:
             note = " (redacted)" if args.redact_runs else " (contains full traces)"
             console.print(f"[dim]run saved to {path}{note}[/dim]")
     bad = [c for c in run.cases if c.status in (FAIL, ERROR, FLAKY)]
-    return FAILED if (bad or run.ungraded_rubrics) else OK
+    if run.budget_exceeded:
+        # A run that stopped early did not examine every case, so exit 0 would
+        # be a claim it has no basis for. `gate` already refused these; `run`
+        # reported them as success, which is the number CI reads.
+        err_console.print(
+            f"[yellow]the token budget was reached before every case ran[/yellow]: "
+            f"{len(run.skipped)} case(s) were not examined, so this run cannot report success. "
+            f"Raise --budget, or narrow the suite with --only/--tags."
+        )
+    return FAILED if (bad or run.ungraded_rubrics or run.budget_exceeded) else OK
 
 
 def cmd_gate(args) -> int:
@@ -236,6 +245,18 @@ def cmd_accept(args) -> int:
             f"[red]refusing to record a partially graded run as the baseline[/red]: "
             f"{run.ungraded_rubrics} rubric(s) were not graded, so those cases have no recorded "
             f"verdict to hold. Grade them, or pass --allow-ungraded."
+        )
+        return FAILED
+    if run.budget_exceeded and not args.force:
+        # The cases the budget cut off have no verdict, and a baseline records
+        # `skipped` for them. That is the worst possible entry to freeze: the
+        # gate treats a case the baseline never graded as one it cannot compare,
+        # so writing this file would blind the gate to those cases from here on.
+        err_console.print(
+            f"[red]refusing to record a budget-truncated run as the baseline[/red]: the token "
+            f"budget was reached and {len(run.skipped)} case(s) were never examined. They would "
+            f"be frozen as 'skipped', which is not a line anything can hold. Raise --budget, or "
+            f"pass --force to record a baseline with gaps on purpose."
         )
         return FAILED
     if run.degraded and not args.allow_degraded:

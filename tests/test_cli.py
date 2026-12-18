@@ -223,3 +223,58 @@ class TestAuxiliaryCommands(CliTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestATruncatedRunCannotReportSuccess(CliTest):
+    """`--budget` stops a run partway through. What happens next matters.
+
+    `gate` already refused an incomplete run. `run` returned 0, and `accept`
+    wrote the gaps into the baseline as `skipped` -- which the gate then treated
+    as a case it had no verdict to compare against. Three steps, each
+    individually defensible, that together blind the gate to whichever cases
+    happened to run last.
+    """
+
+    # Enough for a few cases, not for seven. Keep the cache off so the cost is
+    # actually incurred rather than served from a previous test's run.
+    BUDGET = ("--budget", "20000", "--cache", "off")
+
+    def test_run_exits_nonzero_when_the_budget_is_exhausted(self):
+        code, out = self.invoke("run", SUITE, "--root", self.root, "--script", GOOD,
+                                *self.BUDGET, "--no-save")
+        self.assertEqual(code, FAILED)
+        self.assertIn("budget was reached", self.flat(out))
+
+    def test_the_reason_says_how_many_cases_went_unexamined(self):
+        code, out = self.invoke("run", SUITE, "--root", self.root, "--script", GOOD,
+                                *self.BUDGET, "--no-save", "--json")
+        payload = json.loads(self.stdout)
+        self.assertTrue(payload["budget_exceeded"])
+        self.assertGreater(len([c for c in payload["cases"] if c["status"] == "skipped"]), 0)
+        self.assertEqual(code, FAILED)
+
+    def test_a_run_inside_its_budget_still_exits_zero(self):
+        """The guard must key on truncation, not on the flag being present."""
+        code, out = self.invoke("run", SUITE, "--root", self.root, "--script", GOOD,
+                                "--budget", "10000000", "--no-save")
+        self.assertEqual(code, OK, out)
+        self.assertNotIn("budget was reached", self.flat(out))
+
+    def test_accept_refuses_a_budget_truncated_baseline(self):
+        target = Path(self.root) / "b.json"
+        code, out = self.invoke("accept", SUITE, "--root", self.root, "--script", GOOD,
+                                "--baseline", str(target), *self.BUDGET, "--no-save")
+        self.assertEqual(code, FAILED)
+        self.assertIn("budget-truncated", self.flat(out))
+        self.assertFalse(target.exists(), "a baseline with unexamined cases must not be written")
+
+    def test_force_records_a_truncated_baseline_on_purpose(self):
+        """The escape hatch stays, because refusing outright would be the tool
+        deciding something it does not know. It just cannot be the default."""
+        target = Path(self.root) / "b.json"
+        code, out = self.invoke("accept", SUITE, "--root", self.root, "--script", GOOD,
+                                "--baseline", str(target), *self.BUDGET, "--force", "--no-save")
+        self.assertEqual(code, OK, out)
+        cases = json.loads(target.read_text())["cases"]
+        self.assertIn("skipped", {v["status"] for v in cases.values()},
+                      "the gaps are what --force is consciously freezing")
