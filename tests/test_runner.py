@@ -103,9 +103,50 @@ class TestJudging(unittest.TestCase):
         self.assertEqual(result.score, 1.0, "the one gradable case passed")
         self.assertEqual(len(result.skipped), 1)
 
-    def test_judging_can_be_switched_off(self):
+    def test_switching_judging_off_does_not_pass_the_rubric(self):
+        """The false green this harness shipped with.
+
+        With judging off, a case carrying a rubric recorded the rubric as
+        ok=True and scored as a pass -- so a regression only a rubric can catch
+        came back as a clean run with a perfect score. An ungraded rubric is
+        now not graded, which is not the same as passed.
+        """
         result = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.RUBRIC), judge_enabled=False)
-        self.assertEqual(result.cases[0].status, PASS)
+        self.assertEqual(result.cases[0].status, SKIPPED)
+        self.assertEqual(result.ungraded_rubrics, 1)
+        self.assertEqual(result.score, 0.0)
+        check = result.cases[0].samples[0].checks[-1]
+        self.assertFalse(check.ok)
+        self.assertIn("NOT GRADED", check.label)
+
+    def test_an_explicit_deterministic_only_run_is_labelled_as_such(self):
+        result = run(
+            FixedAgent(default=trace_with(text="hi")),
+            suite_of(self.RUBRIC),
+            judge_enabled=False,
+            deterministic_only=True,
+        )
+        self.assertTrue(result.deterministic_only)
+        self.assertEqual(result.ungraded_rubrics, 1)
+        self.assertFalse(result.degraded, "a deliberate omission is not an outage")
+        self.assertIn("deterministic-only", result.cases[0].samples[0].checks[-1].detail)
+
+    def test_an_unreachable_judge_is_an_outage_not_a_choice(self):
+        judge = Judge(DeadProvider(), JudgeConfig(samples=1))
+        result = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.RUBRIC), judge=judge)
+        self.assertEqual(result.ungraded_rubrics, 1)
+        self.assertTrue(result.degraded)
+        self.assertFalse(result.deterministic_only)
+
+    def test_judge_tokens_count_towards_the_run(self):
+        """Judge calls are model calls. Omitting them understated spend and let
+        them run past --budget unchecked."""
+        provider = MockProvider.from_dict({"rules": [{"when": {}, "respond": {"text": JUDGE_PASS}}]})
+        judge = Judge(provider, JudgeConfig(samples=3))
+        agent = FixedAgent(default=trace_with(text="hi"))
+        with_judge = run(agent, suite_of(self.RUBRIC), judge=judge, samples=1)
+        without = run(agent, suite_of([{"id": "a", "prompt": "p"}]), samples=1)
+        self.assertEqual(with_judge.usage.requests - without.usage.requests, 3)
 
 
 class TestBudget(unittest.TestCase):

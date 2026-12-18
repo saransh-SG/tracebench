@@ -72,32 +72,56 @@ def _build_provider(args, suite: Suite) -> Provider:
     raise ProviderError(f"unknown provider {kind!r}; expected mock, replay or anthropic")
 
 
+def _deterministic_only(args) -> bool:
+    """Whether the caller explicitly asked to skip rubric grading."""
+    return bool(getattr(args, "deterministic_only", False) or getattr(args, "no_judge", False))
+
+
 def _build_judge(args, suite: Suite, main: Provider) -> Judge | None:
-    if getattr(args, "no_judge", False):
+    if _deterministic_only(args):
         return None
     if not any(c.needs_judge for c in suite.cases):
         return None
     kind = (getattr(args, "judge_provider", "") or args.provider or suite.provider or "mock").lower()
-    try:
-        if kind == "mock":
-            script = _resolve_script(args, suite, "judge_script", "judge.mock.yaml")
-            if not script:
-                err_console.print(
-                    "[yellow]warning[/yellow] cases carry rubrics but no judge script was found; "
-                    "rubrics will not be graded (pass --judge-script, or add judge.mock.yaml "
-                    "beside the suite)"
-                )
-                return None
-            provider: Provider = MockProvider.from_file(script, model=suite.judge.model)
-        elif kind == "anthropic":
-            from .providers.anthropic import AnthropicProvider
 
-            provider = AnthropicProvider(model=suite.judge.model)
-        else:
-            provider = main
-    except (ProviderError, MockScriptError) as exc:
-        err_console.print(f"[yellow]warning[/yellow] judge unavailable, rubrics will be skipped: {exc}")
-        return None
+    # A suite that asks for rubrics and a run that cannot grade them is a
+    # configuration error, and it exits 2. It used to warn on stderr and carry
+    # on, which CI swallowed, and every rubric-backed case then scored as a
+    # pass. Silently grading less than the suite asks for is the one thing this
+    # tool must never do.
+    reuse_main = False
+    if kind == "mock":
+        script = _resolve_script(args, suite, "judge_script", "judge.mock.yaml")
+        if not script:
+            n = sum(1 for c in suite.cases if c.needs_judge)
+            raise ProviderError(
+                f"{n} case(s) in this suite carry a rubric, but no judge script was found. "
+                f"Pass --judge-script, put judge.mock.yaml beside the suite, or run with "
+                f"--deterministic-only to skip rubric grading on purpose (those cases will be "
+                f"reported as NOT GRADED, and the gate will refuse the run unless you also "
+                f"pass --allow-ungraded)."
+            )
+        try:
+            provider: Provider = MockProvider.from_file(script, model=suite.judge.model)
+        except MockScriptError as exc:
+            n = sum(1 for c in suite.cases if c.needs_judge)
+            raise ProviderError(
+                f"{n} case(s) in this suite carry a rubric, and the judge script could not be "
+                f"loaded: {exc}. Fix it, or run with --deterministic-only to skip rubric grading "
+                f"on purpose."
+            ) from exc
+    elif kind == "anthropic":
+        from .providers.anthropic import AnthropicProvider
+
+        provider = AnthropicProvider(model=suite.judge.model)
+    else:
+        provider, reuse_main = main, True
+
+    # Judge calls were the one model call the cache never covered, so every
+    # re-run re-billed every vote -- the costliest calls in a live run, and the
+    # reason "a warm re-run makes no model calls" was not true.
+    if not reuse_main:
+        provider = _wrap_cache(provider, args)
     return Judge(provider, suite.judge)
 
 
@@ -128,7 +152,8 @@ def _do_run(args, suite: Suite):
         concurrency=args.concurrency,
         max_turns=args.max_turns,
         budget_tokens=args.budget,
-        judge_enabled=not args.no_judge,
+        judge_enabled=not _deterministic_only(args),
+        deterministic_only=_deterministic_only(args),
     )
     cases = _select(suite, args)
     runner = Runner(suite, agent, provider, judge=judge, config=config)
@@ -136,6 +161,8 @@ def _do_run(args, suite: Suite):
         return runner.run(cases)
     finally:
         provider.close()
+        if judge is not None and judge.provider is not provider:
+            judge.provider.close()
 
 
 # --- commands ---------------------------------------------------------------
@@ -152,11 +179,12 @@ def cmd_run(args) -> int:
     if args.markdown:
         Path(args.markdown).write_text(markdown_summary(run), encoding="utf-8")
     if not args.no_save:
-        path = save_run(run, args.root)
+        path = save_run(run, args.root, redactor=Redactor() if args.redact_runs else None)
         if not args.json:
-            console.print(f"[dim]run saved to {path}[/dim]")
+            note = " (redacted)" if args.redact_runs else " (contains full traces)"
+            console.print(f"[dim]run saved to {path}{note}[/dim]")
     bad = [c for c in run.cases if c.status in (FAIL, ERROR, FLAKY)]
-    return FAILED if bad else OK
+    return FAILED if (bad or run.ungraded_rubrics) else OK
 
 
 def cmd_gate(args) -> int:
@@ -172,6 +200,7 @@ def cmd_gate(args) -> int:
             allow_new_failures=args.allow_new_failures,
             allow_degraded=args.allow_degraded,
             flake_tolerance=args.flake_tolerance,
+            allow_ungraded=args.allow_ungraded,
         ),
     )
 
@@ -183,7 +212,7 @@ def cmd_gate(args) -> int:
     if args.markdown:
         Path(args.markdown).write_text(markdown_summary(run, report), encoding="utf-8")
     if not args.no_save:
-        save_run(run, args.root)
+        save_run(run, args.root, redactor=Redactor() if args.redact_runs else None)
     return OK if report.ok else FAILED
 
 
@@ -202,6 +231,13 @@ def cmd_accept(args) -> int:
     run = _do_run(args, suite)
     render_run(run, console, verbose=False)
 
+    if run.ungraded_rubrics and not args.allow_ungraded:
+        err_console.print(
+            f"[red]refusing to record a partially graded run as the baseline[/red]: "
+            f"{run.ungraded_rubrics} rubric(s) were not graded, so those cases have no recorded "
+            f"verdict to hold. Grade them, or pass --allow-ungraded."
+        )
+        return FAILED
     if run.degraded and not args.allow_degraded:
         err_console.print(
             f"[red]refusing to record a degraded run as the baseline[/red] "
@@ -367,7 +403,12 @@ def _add_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--concurrency", type=int, default=4)
     p.add_argument("--max-turns", type=int, default=8)
     p.add_argument("--budget", type=int, default=None, metavar="TOKENS", help="stop the run once this many tokens are spent")
-    p.add_argument("--no-judge", action="store_true", help="skip every tier-2 rubric")
+    p.add_argument(
+        "--deterministic-only",
+        action="store_true",
+        help="skip every tier-2 rubric on purpose; affected cases report NOT GRADED, never pass",
+    )
+    p.add_argument("--no-judge", action="store_true", help=argparse.SUPPRESS)  # kept as an alias
     p.add_argument("--cache", default="rw", choices=["rw", "read", "refresh", "off"])
     p.add_argument("--cache-path", default="")
     p.add_argument("--only", default="", help="comma-separated case ids")
@@ -378,6 +419,11 @@ def _add_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--verbose", "-v", action="store_true")
     p.add_argument("--no-save", action="store_true")
     p.add_argument("--include-traces", action="store_true", help="put full traces in --json output")
+    p.add_argument(
+        "--redact-runs",
+        action="store_true",
+        help="scrub saved run files before writing them; use when a run leaves this machine",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -399,12 +445,15 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--flake-tolerance", type=float, default=0.0)
     gate.add_argument("--allow-new-failures", action="store_true")
     gate.add_argument("--allow-degraded", action="store_true")
+    gate.add_argument("--allow-ungraded", action="store_true",
+                      help="accept a run that skipped rubrics the suite asks for")
     gate.set_defaults(func=cmd_gate)
 
     accept = sub.add_parser("accept", help="record the current behaviour as the baseline")
     _add_run_flags(accept)
     accept.add_argument("--baseline", default="")
     accept.add_argument("--allow-degraded", action="store_true")
+    accept.add_argument("--allow-ungraded", action="store_true")
     accept.add_argument("--force", action="store_true", help="accept a baseline that is not all green")
     accept.set_defaults(func=cmd_accept)
 

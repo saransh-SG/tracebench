@@ -114,6 +114,9 @@ class GateConfig:
     allow_new_failures: bool = False
     allow_degraded: bool = False
     flake_tolerance: float = 0.0
+    # A run that skipped rubrics the suite asked for is refused by default,
+    # whether the omission was deliberate or an outage. Opting in is explicit.
+    allow_ungraded: bool = False
 
 
 @dataclass
@@ -270,6 +273,15 @@ def compare(baseline: Baseline, run: RunResult, config: GateConfig | None = None
         report.reasons.append(
             f"score fell from {before_shared:.3f} to {after_shared:.3f} across the "
             f"{shared_n} case(s) shared with the baseline (tolerance {cfg.score_epsilon:.3f})"
+        )
+
+    if run.ungraded_rubrics and not cfg.allow_ungraded:
+        report.ok = False
+        how = "deterministic-only run" if run.deterministic_only else "no judge was available"
+        report.reasons.append(
+            f"{run.ungraded_rubrics} rubric(s) the suite requires were not graded ({how}); "
+            f"a case whose rubric never ran has not passed, it was not checked -- "
+            f"pass --allow-ungraded to accept a partially graded run"
         )
 
     if run.degraded and not cfg.allow_degraded:
