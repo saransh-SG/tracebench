@@ -176,3 +176,87 @@ class TestConcurrency(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestADeterministicVerdictSurvivesAnUngradedRubric(unittest.TestCase):
+    """Free, certain evidence must not be erased by a check that never ran.
+
+    The ungraded-rubric branch overwrote the sample's status unconditionally, so
+    a case that had already failed tier 0 -- a wrong tool call, deterministic
+    and free -- came back as SKIPPED under --deterministic-only. The finding
+    disappeared, and with --allow-ungraded the gate then passed the run. This is
+    the same mistake as the original false green, pointed the other way: there
+    it called an ungraded rubric a pass, here it called a hard failure
+    ungraded.
+    """
+
+    # Carries both a deterministic assertion and a rubric.
+    BOTH = [
+        {
+            "id": "a",
+            "prompt": "p",
+            "expect": {
+                "policy": {"always_calls": ["search_items"]},
+                "response": {"rubric": "the reply says the change was staged, not applied"},
+            },
+        }
+    ]
+
+    def _judge(self, reply=JUDGE_PASS):
+        return Judge(
+            MockProvider.from_dict({"rules": [{"when": {}, "respond": {"text": reply}}]}),
+            JudgeConfig(samples=1),
+        )
+
+    def test_a_deterministic_failure_is_still_a_failure(self):
+        # No tool calls at all, so always_calls fails before any rubric matters.
+        result = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.BOTH), judge_enabled=False)
+        self.assertEqual(result.cases[0].status, FAIL)
+
+    def test_a_deterministic_error_is_still_an_error(self):
+        result = run(ExplodingAgent(), suite_of(self.BOTH), judge_enabled=False)
+        self.assertEqual(result.cases[0].status, ERROR)
+
+    def test_it_is_not_counted_as_an_ungraded_rubric(self):
+        """Tier 2 is gated on the cheap tiers passing, so this rubric was never
+        going to be graded in a full run either. Counting it would make the gate
+        refuse the run for a grading gap that does not exist, and would hide the
+        real reason behind a bookkeeping complaint."""
+        result = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.BOTH), judge_enabled=False)
+        self.assertEqual(result.ungraded_rubrics, 0)
+
+    def test_no_not_graded_check_is_invented_for_it(self):
+        result = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.BOTH), judge_enabled=False)
+        labels = [c.label for c in result.cases[0].samples[0].checks]
+        self.assertNotIn("rubric (NOT GRADED)", labels)
+
+    def test_an_ungraded_run_agrees_with_a_judged_one_on_this_case(self):
+        """The invariant worth holding: for a case that fails deterministically,
+        turning rubric grading off changes nothing at all."""
+        agent_args = (FixedAgent(default=trace_with(text="hi")), suite_of(self.BOTH))
+        judged = run(*agent_args, judge=self._judge())
+        ungraded = run(FixedAgent(default=trace_with(text="hi")), suite_of(self.BOTH), judge_enabled=False)
+        self.assertEqual(judged.cases[0].status, FAIL)
+        self.assertEqual(judged.cases[0].status, ungraded.cases[0].status)
+        self.assertEqual(judged.ungraded_rubrics, ungraded.ungraded_rubrics)
+
+    def test_a_passing_case_still_reports_its_rubric_as_ungraded(self):
+        """The guard is narrow: a sample that cleared the cheap tiers has a
+        rubric that genuinely should have run, and that still must not pass."""
+        passing = [
+            {
+                "id": "a",
+                "prompt": "p",
+                "expect": {
+                    "policy": {"always_calls": ["search_items"]},
+                    "response": {"rubric": "the reply says the change was staged"},
+                },
+            }
+        ]
+        result = run(
+            FixedAgent(default=trace_with([("search_items", {})], text="hi")),
+            suite_of(passing),
+            judge_enabled=False,
+        )
+        self.assertEqual(result.cases[0].status, SKIPPED)
+        self.assertEqual(result.ungraded_rubrics, 1)

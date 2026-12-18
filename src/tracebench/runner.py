@@ -198,7 +198,16 @@ class Runner:
                 )
                 if not jv.ok:
                     verdict.status = FAIL
-        elif case.needs_judge and not (self.config.judge_enabled and self.judge):
+        elif case.needs_judge and status == PASS and not (self.config.judge_enabled and self.judge):
+            # Only a sample that passed the cheap tiers has a rubric worth
+            # reporting as ungraded. `status == PASS` is load-bearing: without
+            # it, a sample that had already FAILED tier 0 -- a wrong tool call,
+            # free and certain evidence -- was overwritten with SKIPPED, and the
+            # finding disappeared. A judged run would not have graded that
+            # rubric either, because tier 2 is gated on the cheap tiers passing,
+            # so there is no grading gap to report and nothing to override: the
+            # deterministic verdict stands exactly as a full run would leave it.
+            #
             # The case asked for a rubric and no rubric was applied. Before this
             # was fixed the check was recorded as ok=True and the case scored as
             # a pass, so a wording regression that only a rubric can catch came
