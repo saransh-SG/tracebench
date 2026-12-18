@@ -55,6 +55,67 @@ check came from, and adding an assertion type requires no reporting changes.
 **`Baseline`** — a committed JSON file of per-case statuses. A claim about how
 the agent behaves, reviewed alongside the code that changes it.
 
+## How a verdict is reached
+
+```mermaid
+flowchart TD
+    START["case: prompt + expectations"] --> SAMPLE["run the agent k times<br/>default k = 3"]
+
+    SAMPLE --> T0{"tier 0<br/>policy invariants<br/>free"}
+    T0 -->|violated| SFAIL["sample: fail"]
+    T0 -->|ok| T1{"tier 1<br/>trajectory and arguments<br/>free"}
+    T1 -->|mismatch| SFAIL
+    T1 -->|ok| HASR{"does this case<br/>carry a rubric?"}
+
+    HASR -->|no| SPASS["sample: pass"]
+    HASR -->|yes| JUDGE{"is a judge<br/>available?"}
+
+    JUDGE -->|none configured| SETUP["exit 2<br/>setup error, before the run"]
+    JUDGE -->|outage mid-run| UNGRADED["NOT GRADED<br/>run marked degraded"]
+    JUDGE -->|deterministic-only| UNGRADED
+    JUDGE -->|yes| T2{"tier 2<br/>judge votes on the final text<br/>costs calls"}
+
+    T2 -->|below threshold| SFAIL
+    T2 -->|meets threshold| SPASS
+
+    SPASS --> COLLAPSE{"do the k samples<br/>agree?"}
+    SFAIL --> COLLAPSE
+    UNGRADED --> CASE_UNG["case: skipped<br/>not a pass"]
+
+    COLLAPSE -->|all pass| CPASS["case: pass"]
+    COLLAPSE -->|all fail| CFAIL["case: fail"]
+    COLLAPSE -->|they disagree| CFLAKY["case: flaky<br/>never rounded up"]
+
+    CPASS --> GATE{"gate: compare each case<br/>against the baseline"}
+    CFAIL --> GATE
+    CFLAKY --> GATE
+    CASE_UNG --> GATE
+
+    GATE -->|"no case got worse, nothing ungraded"| OK["exit 0"]
+    GATE -->|"a case regressed, or a rubric never ran"| BAD["exit 1"]
+
+    classDef bad fill:#fdd,stroke:#c33
+    classDef good fill:#dfd,stroke:#3a3
+    classDef setup fill:#eee,stroke:#888
+    class SFAIL,CFAIL,CFLAKY,BAD bad
+    class SPASS,CPASS,OK good
+    class SETUP,UNGRADED,CASE_UNG setup
+```
+
+Three things in that diagram are the whole design.
+
+**Tier 2 sits downstream of tiers 0 and 1.** The expensive, non-deterministic
+check runs only when the free deterministic ones have already passed. Three of
+the worked example's seven cases never reach it at all.
+
+**Two exits are neither pass nor fail.** An unavailable judge gives
+`NOT GRADED`; a missing judge configuration gives exit 2 before the run starts.
+Neither may read as a pass — this project shipped with that edge resolving to
+"pass", and it is the reason the diagram is drawn at all.
+
+**Disagreement between samples is its own verdict.** `flaky` is a third state
+that fails the gate, not a pass with an asterisk.
+
 ## Decisions
 
 ### Tiering, and running tiers conditionally
