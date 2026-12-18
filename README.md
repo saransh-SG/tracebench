@@ -175,9 +175,11 @@ after them:
 
 Judge calls are cached too. They were not, which is why "a warm re-run makes no
 model calls" used to be false: the agent's calls were cached and every judge
-vote was re-billed. Measured on the example — cold: 68 fresh calls, 19 served
-from cache (identical judge prompts across samples dedupe within the run);
-warm: **0 fresh calls, all 87 from cache**.
+vote was re-billed. Measured on the example: 87 calls in total, of which
+**a warm run makes 0 fresh ones**. A cold run makes 63–64 of them fresh and
+serves the rest from the cache it is still filling, because the three samples of
+a deterministic case produce identical judge prompts; the exact split shifts by
+a call or two with scheduling, which is why it is quoted as a range.
 
 **Fixtures come from production.** `tracebench record` captures live traffic to a
 cassette and `tracebench promote` turns traces into case skeletons — with redaction

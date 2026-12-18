@@ -237,9 +237,11 @@ fix did not simply disable caching.
 **Judge calls are cached too.** They were not, which made the documented claim
 "a warm re-run makes no model calls" false in the most expensive direction: the
 agent's calls were cached and every judge vote was re-billed on every run.
-Measured on the worked example — cold: 68 fresh calls and 19 served from cache
-(identical judge prompts across samples dedupe *within* the cold run); warm:
-0 fresh calls, all 87 from cache.
+Measured on the worked example: 87 calls in total, of which a warm run makes 0
+fresh. A cold run makes 63–64 fresh and serves the remainder from the cache it
+is still filling, because the three samples of a deterministic case produce
+identical judge prompts. The split moves by a call or two with scheduling, so
+it is quoted as a range rather than a figure that will not reproduce.
 
 Two jobs, and the second matters more: cost, and reproducibility. With a warm
 cache a run is deterministic, so a failure can be examined at leisure instead
@@ -335,13 +337,15 @@ against the scripted model and scripted judge:
 
 | | fresh calls | from cache | total |
 | --- | --- | --- | --- |
-| cold run | 68 | 19 | 87 |
+| cold run | 63–64 | 23–24 | 87 |
 | warm run | **0** | 87 | 87 |
 
 The 87 is 51 agent calls (17 per sample, and `sample_tag` differs so they do
 not dedupe) plus 36 judge calls (4 rubric-bearing cases × 3 samples × 3 votes).
-19 of the judge calls dedupe inside the cold run itself, because the three
-samples of a deterministic case produce identical judge prompts.
+Roughly 24 of the judge calls dedupe inside the cold run itself, because the
+three samples of a deterministic case produce identical judge prompts. The
+range is there because concurrency decides how many find an identical call
+already cached; the total does not move, and the warm figure is exactly 0.
 
 The tier split is what makes that affordable: 3 of 7 cases never reach tier 2
 at all, and no case reaches it when a cheaper tier has already failed. Handing
