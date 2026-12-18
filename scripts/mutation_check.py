@@ -77,6 +77,34 @@ MUTATIONS: list[tuple[str, str, str, str, str]] = [
                 f"{n} case(s) in this suite carry a rubric, but no judge script was found. "''',
         "a suite with rubrics runs ungraded instead of refusing to start",
     ),
+    (
+        "deterministic-failure-erased-by-ungraded-rubric",
+        "src/tracebench/runner.py",
+        "        elif case.needs_judge and status == PASS and not (self.config.judge_enabled and self.judge):",
+        "        elif case.needs_judge and not (self.config.judge_enabled and self.judge):",
+        "a tier-0 violation is overwritten with SKIPPED, so the finding disappears",
+    ),
+    (
+        "truncated-run-reports-success",
+        "src/tracebench/cli.py",
+        "    return FAILED if (bad or run.ungraded_rubrics or run.budget_exceeded) else OK",
+        "    return FAILED if (bad or run.ungraded_rubrics) else OK",
+        "a run that examined only some of its cases exits 0",
+    ),
+    (
+        "accept-freezes-a-truncated-baseline",
+        "src/tracebench/cli.py",
+        "    if run.budget_exceeded and not args.force:",
+        "    if False:",
+        "unexamined cases are frozen into the baseline as 'skipped'",
+    ),
+    (
+        "skipped-baseline-entry-cannot-fail",
+        "src/tracebench/gate.py",
+        "        if before == SKIPPED and case.status not in (PASS, SKIPPED):",
+        "        if False:",
+        "a case the baseline never graded can fail on every run and never be reported",
+    ),
 ]
 
 

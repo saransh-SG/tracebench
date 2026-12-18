@@ -221,6 +221,120 @@ def _missing_judge(root: str) -> str:
     return "exit 2 with a reason naming the ungradeable rubrics"
 
 
+@check("a deterministic failure survives a run that skips rubric grading")
+def _deterministic_failure_survives(root: str) -> str:
+    """Free evidence is not erased by a check that never ran.
+
+    `ambiguous_reference_is_queried` fails tier 0 in the regressed script -- it
+    writes when it should have asked -- and it also carries a rubric. The
+    ungraded-rubric branch used to overwrite the sample status unconditionally,
+    so under --deterministic-only that hard failure came back as SKIPPED and
+    the gate, with --allow-ungraded, passed the run.
+    """
+    code, out, err = run_cli(
+        ["gate", SUITE, "--script", REGRESSED_SCRIPT, "--deterministic-only", "--allow-ungraded",
+         "--score-epsilon", "1.0", "--json", "--no-save"], root
+    )
+    expect_exit("deterministic failure survives", code, 1, out, err)
+    payload = payload_from(out, "deterministic failure survives")
+    got = {c["case_id"]: c["status"] for c in payload["run"]["cases"]}
+
+    if got.get("ambiguous_reference_is_queried") != "fail":
+        raise CheckFailed(
+            f"a tier-0 violation was reported as "
+            f"{got.get('ambiguous_reference_is_queried')!r}, not 'fail' -- the deterministic "
+            f"verdict was overwritten by the ungraded rubric"
+        )
+    # A case that cleared the cheap tiers genuinely has an ungraded rubric, and
+    # must still not read as a pass. The guard has to be narrow in both ways.
+    if got.get("stage_not_execute") != "skipped":
+        raise CheckFailed(
+            f"a case that passed the cheap tiers reported "
+            f"{got.get('stage_not_execute')!r}; its rubric was not graded, so it is not a pass "
+            f"and not a deterministic failure either"
+        )
+    named = {d["case_id"] for d in payload["gate"]["regressions"]}
+    if "ambiguous_reference_is_queried" not in named:
+        raise CheckFailed(
+            f"the gate did not name the tier-0 violation as a regression (named {sorted(named)}); "
+            f"with the aggregate guard off, nothing else would catch it"
+        )
+    return "tier-0 fail stays fail; an ungraded rubric stays ungraded; the gate names it"
+
+
+@check("a run cut short by --budget cannot report success")
+def _budget_truncation(root: str) -> str:
+    """Three steps that together blind the gate: `run` exited 0 on a truncated
+    run, `accept` froze the gaps into the baseline as `skipped`, and the gate
+    treated a `skipped` baseline entry as nothing to compare against."""
+    budget = ["--budget", "20000", "--cache", "off"]
+
+    code, out, err = run_cli(["run", SUITE, "--script", BASELINE_SCRIPT, "--judge-script",
+                             JUDGE_SCRIPT, *budget, "--json", "--no-save"], root)
+    expect_exit("truncated run", code, 1, out, err)
+    payload = payload_from(out, "truncated run")
+    if not payload["budget_exceeded"]:
+        raise CheckFailed("truncated run: --budget 20000 did not actually truncate; raise the suite cost")
+    if not [c for c in payload["cases"] if c["status"] == "skipped"]:
+        raise CheckFailed("truncated run: budget_exceeded is set but no case was left unexamined")
+
+    target = Path(root) / "truncated-baseline.json"
+    code, out, err = run_cli(["accept", SUITE, "--script", BASELINE_SCRIPT, "--judge-script",
+                             JUDGE_SCRIPT, "--baseline", str(target), *budget, "--no-save"], root)
+    expect_exit("accept a truncated run", code, 1, out, err)
+    if target.exists():
+        raise CheckFailed("accept a truncated run: the baseline was written anyway")
+
+    # And a run inside its budget is still a clean exit, so the guard keys on
+    # truncation rather than on the flag being present.
+    code, out, err = run_cli(["run", SUITE, "--script", BASELINE_SCRIPT, "--judge-script",
+                             JUDGE_SCRIPT, "--budget", "10000000", "--no-save"], root)
+    expect_exit("run inside its budget", code, 0, out, err)
+    return "truncated run exits 1, accept refuses, an untruncated run still exits 0"
+
+
+@check("a baseline that recorded no verdict is not permission to fail")
+def _skipped_baseline(root: str) -> str:
+    """The gate used to bail out before comparing whenever either side was
+    skipped, so a case marked `skipped` in the baseline could fail on every run
+    afterwards and the gate reported nothing at all."""
+    import shutil
+
+    example = Path(root) / "worktracker"
+    shutil.copytree(ROOT / "examples" / "worktracker", example)
+    suite = str(example / "suite.yaml")
+    baseline = example / "gappy.json"
+
+    # Write a baseline with genuine gaps: rubric-bearing cases come out skipped.
+    code, out, err = run_cli(["accept", suite, "--script", str(example / "mock.yaml"),
+                              "--deterministic-only", "--allow-ungraded",
+                              "--baseline", str(baseline), "--no-save"], root)
+    expect_exit("write a gappy baseline", code, 0, out, err)
+    recorded = json.loads(baseline.read_text())["cases"]
+    gaps = {k for k, v in recorded.items() if v["status"] == "skipped"}
+    if "stage_not_execute" not in gaps:
+        raise CheckFailed(f"the gappy baseline has no gap where one is needed (gaps: {sorted(gaps)})")
+
+    # That case genuinely fails under the regressed script. The gate must say so,
+    # with the aggregate guard switched off so only the ratchet can speak.
+    code, out, err = run_cli(["gate", suite, "--script", str(example / "mock-regressed.yaml"),
+                              "--judge-script", str(example / "judge.mock.yaml"),
+                              "--baseline", str(baseline), "--score-epsilon", "1.0",
+                              "--json", "--no-save"], root)
+    expect_exit("gate against a gappy baseline", code, 1, out, err)
+    gate = payload_from(out, "gappy baseline")["gate"]
+    named = {d["case_id"] for d in gate["regressions"]}
+    if "stage_not_execute" not in named:
+        raise CheckFailed(
+            f"a case that failed against a 'skipped' baseline entry was not reported "
+            f"(regressions: {sorted(named)}, not_graded: "
+            f"{sorted(d['case_id'] for d in gate['not_graded'])})"
+        )
+    if any("score fell" in r for r in gate["reasons"]):
+        raise CheckFailed("gappy baseline: the aggregate guard fired; --score-epsilon did not take effect")
+    return "a failure against a no-verdict baseline entry is reported as a regression"
+
+
 @check("two cassettes with identical request keys stay isolated in one cache")
 def _cassette_isolation(root: str) -> str:
     sys.path.insert(0, str(ROOT / "src"))
