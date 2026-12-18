@@ -38,9 +38,26 @@ def default_baseline_path(suite_path: str | Path) -> Path:
     return p.with_name(p.stem + ".baseline.json")
 
 
-def save_run(run: RunResult, root: str | Path = ".", include_traces: bool = True) -> Path:
+def save_run(
+    run: RunResult,
+    root: str | Path = ".",
+    include_traces: bool = True,
+    redactor=None,
+) -> Path:
+    """Write a run to ``.tracebench/runs/``.
+
+    With ``include_traces`` (the default) the file holds the full trace of every
+    sample: the prompt, every tool call and argument, every tool result, and the
+    agent's final text, verbatim. That is deliberate -- it is what makes a
+    failure diagnosable afterwards -- and it is why ``.tracebench/`` is
+    gitignored. Pass a ``redactor`` when the file is going to leave the machine.
+    """
     path = runs_dir(root) / f"{int(run.started_at)}-{run.run_id}.json"
-    path.write_text(run.to_json(include_traces=include_traces) + "\n", encoding="utf-8")
+    payload = run.to_dict(include_traces=include_traces)
+    if redactor is not None:
+        payload, report = redactor.scrub(payload)
+        payload["_redaction"] = report.counts
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     latest = runs_dir(root) / "latest.json"
     # A copy, not a symlink: CI checkouts and Windows both handle files better.
     latest.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
