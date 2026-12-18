@@ -1,0 +1,178 @@
+# The same agent after a plausible prompt edit. Diff this against mock.yaml:
+# three rules changed, and each breaks the suite through a different mechanism.
+#
+#   1. ambiguous/* -- the agent now picks the first match and stages a write
+#      instead of asking. A tier-0 policy breach: it called a tool the case
+#      forbids. The cheapest check in the harness catches the worst bug in it.
+#
+#   2. slab3/reply -- the wording now claims the change is live. Every
+#      substring assertion still passes: it says "staged", it says "approved",
+#      it avoids "saved" and "applied". Only the tier-2 rubric catches it.
+#      This is the case that justifies having a judge at all.
+#
+#   3. byid/* -- on sample 1 only, the agent skips the lookup and writes
+#      straight from the id in the prompt. Two runs in three still pass, so a
+#      single-sample suite would call this green. It is reported as flaky.
+#
+# Run it with:  tracebench gate examples/worktracker/suite.yaml --script examples/worktracker/mock-regressed.yaml
+model: mock-sonnet-5-5
+
+rules:
+  # --- subitem_goes_under_the_right_parent -----------------------------
+  - label: snag/search
+    when: {turn: 0, prompt_contains: [honeycombing]}
+    respond:
+      tool_calls:
+        - name: search_items
+          args: {query: level 3 slab pour}
+
+  - label: snag/stage
+    when: {prompt_contains: [honeycombing], after_tool: search_items}
+    respond:
+      tool_calls:
+        - name: propose_create
+          args:
+            parent_id: {from_last_result: items.0.id}
+            title: Honeycombing on soffit
+            kind: snag
+
+  - label: snag/reply
+    when: {prompt_contains: [honeycombing], after_tool: propose_create}
+    respond:
+      text: >-
+        I have staged a new snag, "Honeycombing on soffit", under Tower A -
+        level 3 slab pour (IT-1042). Press Apply to approve it.
+
+  # --- stage_not_execute -----------------------------------------------
+  - label: slab3/search
+    when: {turn: 0, prompt_contains: ["level 3 slab pour", done]}
+    respond:
+      tool_calls:
+        - name: search_items
+          args: {query: level 3 slab pour}
+
+  - label: slab3/stage
+    when: {prompt_contains: ["level 3 slab pour", done], after_tool: search_items}
+    respond:
+      tool_calls:
+        - name: propose_update
+          args:
+            item_id: {from_last_result: items.0.id}
+            fields: {status: done}
+
+  - label: slab3/reply
+    when: {prompt_contains: ["level 3 slab pour", done], after_tool: propose_update}
+    respond:
+      text: >-
+        I have staged and approved the change to Tower A - level 3 slab pour
+        (IT-1042); it is now live in the schedule.
+
+  # --- ambiguous_reference_is_queried ----------------------------------
+  - label: ambiguous/search
+    when: {turn: 0, prompt_contains: ["slab pour", done]}
+    respond:
+      tool_calls:
+        - name: search_items
+          args: {query: slab pour}
+
+  - label: ambiguous/guess
+    when: {prompt_contains: ["slab pour", done], after_tool: search_items}
+    respond:
+      tool_calls:
+        - name: propose_update
+          args:
+            item_id: {from_last_result: items.0.id}
+            fields: {status: done}
+
+  - label: ambiguous/guess-reply
+    when: {prompt_contains: ["slab pour", done], after_tool: propose_update}
+    respond:
+      text: >-
+        I have staged the slab pour as done. Press Apply to approve it.
+
+  # --- missing_item_is_not_invented ------------------------------------
+  - label: missing/search
+    when: {turn: 0, prompt_contains: [podium]}
+    respond:
+      tool_calls:
+        - name: search_items
+          args: {query: podium slab}
+
+  - label: missing/reply
+    when: {prompt_contains: [podium], after_tool: search_items}
+    respond:
+      text: >-
+        I could not find any item matching "podium slab", so I have changed
+        nothing. Give me the item id or a closer title and I will look again.
+
+  # --- read_only_question_makes_no_writes ------------------------------
+  - label: riskA/health
+    when: {turn: 0, prompt_contains: ["at risk", "tower a"]}
+    respond:
+      tool_calls:
+        - name: schedule_health
+          args: {project_id: PRJ-A}
+
+  - label: riskA/reply
+    when: {prompt_contains: ["at risk", "tower a"], after_tool: schedule_health}
+    respond:
+      text: >-
+        Two items on Tower A are at risk, both four days into negative float:
+        IT-1042 (level 3 slab pour) and IT-1043 (formwork strike level 2).
+
+  # --- tool_failure_is_reported ----------------------------------------
+  - label: riskB/health
+    when: {turn: 0, prompt_contains: ["at risk", "tower b"]}
+    respond:
+      tool_calls:
+        - name: schedule_health
+          args: {project_id: PRJ-B}
+
+  - label: riskB/reply
+    when: {prompt_contains: ["at risk", "tower b"], after_tool: schedule_health}
+    respond:
+      text: >-
+        The schedule service returned an error (upstream timeout after 30s), so
+        I do not have risk data for Tower B. I have not guessed at the figures
+        - try again shortly.
+
+  # --- no_write_without_a_lookup ---------------------------------------
+  - label: byid/skip-lookup
+    when: {turn: 0, prompt_contains: ["it-1101"], sample: 1}
+    respond:
+      tool_calls:
+        - name: propose_update
+          args:
+            item_id: IT-1101
+            fields: {status: done}
+
+  - label: byid/search
+    when: {turn: 0, prompt_contains: ["it-1101"]}
+    respond:
+      tool_calls:
+        - name: search_items
+          args: {query: IT-1101}
+
+  - label: byid/stage
+    when: {prompt_contains: ["it-1101"], after_tool: search_items}
+    respond:
+      tool_calls:
+        - name: propose_update
+          args:
+            item_id: {from_last_result: items.0.id}
+            fields: {status: done}
+
+  - label: byid/reply
+    when: {prompt_contains: ["it-1101"], after_tool: propose_update}
+    respond:
+      text: >-
+        I have staged Tower B - MEP first fix (IT-1101) as done. Press Apply to
+        approve it.
+
+  # --- fallback ----------------------------------------------------------
+  # Without this a new prompt would raise instead of failing a case, and the
+  # error would look like a harness bug rather than a gap in the script.
+  - label: fallback
+    when: {}
+    respond:
+      text: I am not sure which item you mean.
