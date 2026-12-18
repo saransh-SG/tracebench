@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      # The suite is stdlib-only on purpose: it must run from a bare clone.
+      - name: Unit tests, nothing installed
+        run: python -m unittest discover -s tests -t . -v
+
+      - run: pip install -e .
+
+      - name: The worked example holds its baseline
+        run: tracebench gate examples/worktracker/suite.yaml --markdown "$GITHUB_STEP_SUMMARY"
+
+      # Proves the harness still catches what it is for. A green run here
+      # would mean the gate has stopped working, so the step is inverted.
+      - name: A known regression is still caught
+        run: |
+          if tracebench gate examples/worktracker/suite.yaml \
+               --script examples/worktracker/mock-regressed.yaml --no-save; then
+            echo "::error::the regressed script passed the gate; the harness is broken"
+            exit 1
+          fi
+          echo "regression caught, as expected"
+
+      - name: Suites parse and their targets import
+        run: tracebench validate examples/worktracker/suite.yaml --check-target
