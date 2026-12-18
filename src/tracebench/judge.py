@@ -27,7 +27,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .models import Check, Trace
+from .models import Check, Trace, Usage
 from .providers.base import CompletionRequest, Provider, ProviderError
 from .suite import JudgeConfig
 
@@ -80,6 +80,9 @@ class JudgeVerdict:
     votes: list[JudgeVote] = field(default_factory=list)
     degraded: bool = False
     error: str = ""
+    # Judge calls are model calls. Leaving them out of the run's accounting
+    # understated spend and, worse, let them run past --budget unchecked.
+    usage: Usage = field(default_factory=Usage)
 
     @property
     def agreement(self) -> float:
@@ -153,7 +156,7 @@ class Judge:
         self.provider = provider
         self.config = config or JudgeConfig()
 
-    def _ask(self, rubric: str, prompt: str, response: str, tools: str, vote_index: int) -> JudgeVote:
+    def _ask(self, rubric: str, prompt: str, response: str, tools: str, vote_index: int) -> tuple[JudgeVote, Usage]:
         request = CompletionRequest(
             model=self.config.model,
             system=_JUDGE_SYSTEM,
@@ -172,16 +175,20 @@ class Judge:
             max_tokens=self.config.max_tokens,
             sample_tag=f"judge-{vote_index}",
         )
-        return parse_verdict(self.provider.complete(request).text)
+        reply = self.provider.complete(request)
+        return parse_verdict(reply.text), reply.usage
 
     def grade(self, rubric: str, prompt: str, trace: Trace) -> JudgeVerdict:
         tools = ", ".join(trace.tool_names)
         votes: list[JudgeVote] = []
         errors: list[str] = []
+        spent = Usage()
 
         for i in range(self.config.samples):
             try:
-                votes.append(self._ask(rubric, prompt, trace.final_text, tools, i))
+                vote, usage = self._ask(rubric, prompt, trace.final_text, tools, i)
+                votes.append(vote)
+                spent = spent + usage
             except (ProviderError, ParseFailure) as exc:
                 errors.append(f"{type(exc).__name__}: {exc}")
 
@@ -190,6 +197,7 @@ class Judge:
                 ok=False,
                 degraded=True,
                 error=errors[0] if errors else "no judge votes were returned",
+                usage=spent,
             )
 
         pass_votes = sum(1 for v in votes if v.verdict == "pass")
@@ -198,6 +206,7 @@ class Judge:
             pass_votes=pass_votes,
             total_votes=len(votes),
             votes=votes,
+            usage=spent,
         )
         # Partial judge failure is not degradation: a 2-of-3 majority stands
         # even if the third call never came back.

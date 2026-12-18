@@ -61,6 +61,11 @@ class RunConfig:
     budget_tokens: int | None = None
     judge_enabled: bool = True
     include_traces: bool = False
+    # Set only when the caller explicitly asked for a deterministic-only run.
+    # It does not change what is graded -- an ungraded rubric is ungraded
+    # either way -- it records that the omission was deliberate, so the report
+    # can say so and the gate can tell intent from accident.
+    deterministic_only: bool = False
 
     def __post_init__(self) -> None:
         if self.concurrency < 1:
@@ -81,7 +86,12 @@ class _Shared:
     degraded: bool = False
     degraded_reason: str = ""
     budget_exceeded: bool = False
+    ungraded_rubrics: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def count_ungraded_rubric(self) -> None:
+        with self.lock:
+            self.ungraded_rubrics += 1
 
     def add_usage(self, usage: Usage, cap: int | None) -> None:
         with self.lock:
@@ -131,8 +141,13 @@ class Runner:
             ])
 
         started = time.perf_counter()
+        # The agent receives the turn cap through its context. Before this, the
+        # --max-turns flag was parsed, stored and never handed to anyone, so it
+        # silently did nothing. A case that sets max_turns itself still wins.
+        context = dict(case.context)
+        context.setdefault("max_turns", self.config.max_turns)
         try:
-            trace = self.agent.run(case.prompt, dict(case.context), self.provider, sample=sample)
+            trace = self.agent.run(case.prompt, context, self.provider, sample=sample)
         except ProviderError as exc:
             trace = Trace(case_id=case.id, sample=sample, error=str(exc), terminal="provider_error")
         except Exception as exc:  # noqa: BLE001 - a broken agent is a result, not a crash
@@ -156,13 +171,17 @@ class Runner:
         if status == PASS and case.needs_judge and self.config.judge_enabled and self.judge:
             rubric = case.expect.response.rubric or ""
             jv = self.judge.grade(rubric, case.prompt, trace)
+            # Judge calls are model calls: they belong in the run's accounting
+            # and under the same budget cap as the agent's own.
+            shared.add_usage(jv.usage, self.config.budget_tokens)
             if jv.degraded:
                 verdict.judge_degraded = True
                 verdict.status = SKIPPED
                 verdict.checks.append(
-                    Check(tier=2, kind="rubric", label="rubric (not graded)", ok=True, detail=jv.summary)
+                    Check(tier=2, kind="rubric", label="rubric (NOT GRADED)", ok=False, detail=jv.summary)
                 )
                 shared.mark_degraded(jv.error or "judge unavailable")
+                shared.count_ungraded_rubric()
             else:
                 from .judge import _rubric_label
 
@@ -179,10 +198,32 @@ class Runner:
                 )
                 if not jv.ok:
                     verdict.status = FAIL
-        elif case.needs_judge and not (self.config.judge_enabled and self.judge):
-            verdict.checks.append(
-                Check(tier=2, kind="rubric", label="rubric (not graded)", ok=True, detail="judging disabled")
+        elif case.needs_judge and status == PASS and not (self.config.judge_enabled and self.judge):
+            # Only a sample that passed the cheap tiers has a rubric worth
+            # reporting as ungraded. `status == PASS` is load-bearing: without
+            # it, a sample that had already FAILED tier 0 -- a wrong tool call,
+            # free and certain evidence -- was overwritten with SKIPPED, and the
+            # finding disappeared. A judged run would not have graded that
+            # rubric either, because tier 2 is gated on the cheap tiers passing,
+            # so there is no grading gap to report and nothing to override: the
+            # deterministic verdict stands exactly as a full run would leave it.
+            #
+            # The case asked for a rubric and no rubric was applied. Before this
+            # was fixed the check was recorded as ok=True and the case scored as
+            # a pass, so a wording regression that only a rubric can catch came
+            # back as a clean green run with a perfect score.
+            why = (
+                "deterministic-only run: rubric not applied"
+                if self.config.deterministic_only
+                else "no judge was available, so the rubric was not applied"
             )
+            verdict.status = SKIPPED
+            verdict.checks.append(
+                Check(tier=2, kind="rubric", label="rubric (NOT GRADED)", ok=False, detail=why)
+            )
+            shared.count_ungraded_rubric()
+            if not self.config.deterministic_only:
+                shared.mark_degraded("a rubric was required but no judge was available")
 
         return verdict
 
@@ -249,5 +290,7 @@ class Runner:
         result.degraded = shared.degraded
         result.degraded_reason = shared.degraded_reason
         result.budget_exceeded = shared.budget_exceeded
+        result.ungraded_rubrics = shared.ungraded_rubrics
+        result.deterministic_only = self.config.deterministic_only
         result.finished_at = time.time()
         return result

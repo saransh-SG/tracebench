@@ -284,6 +284,11 @@ class RunResult:
     degraded_reason: str = ""
     budget_exceeded: bool = False
     suite_fingerprint: str = ""
+    # Rubrics the suite asked for and the run did not grade. Tracked separately
+    # from `degraded` because the gate must be able to refuse a run on this
+    # alone: a case whose rubric never ran has not passed, it was not checked.
+    ungraded_rubrics: int = 0
+    deterministic_only: bool = False
 
     # --- derived -------------------------------------------------------
 
@@ -346,6 +351,8 @@ class RunResult:
             "degraded": self.degraded,
             "degraded_reason": self.degraded_reason,
             "budget_exceeded": self.budget_exceeded,
+            "ungraded_rubrics": self.ungraded_rubrics,
+            "deterministic_only": self.deterministic_only,
             "usage": self.usage.to_dict(),
             "cases": [c.to_dict(include_traces) for c in self.cases],
         }

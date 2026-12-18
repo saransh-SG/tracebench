@@ -168,3 +168,80 @@ class TestBaselineIO(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestASkippedBaselineIsNotPermissionToFail(unittest.TestCase):
+    """A baseline that recorded no verdict for a case.
+
+    Baselines pick up `skipped` entries easily: a run cut short by `--budget`,
+    or one where rubrics were never graded. The comparison loop used to bail out
+    before comparing anything whenever either side was skipped, so such a case
+    could fail or error on every run afterwards and the gate reported nothing.
+    A gate going permanently blind on a case, by accident rather than by choice,
+    is the quietest way for this tool to stop doing its job.
+    """
+
+    BASE = [("a", PASS, 1.0, 1.0), ("gap", SKIPPED, 0.0, 1.0)]
+
+    def test_a_failure_against_a_skipped_baseline_fails_the_gate(self):
+        report = compare(
+            baseline_of(self.BASE),
+            run_with([("a", PASS, 1.0, 1.0), ("gap", FAIL, 0.0, 1.0)]),
+        )
+        self.assertFalse(report.ok)
+        self.assertEqual([d.case_id for d in report.regressions], ["gap"])
+        self.assertNotIn("gap", [d.case_id for d in report.not_graded])
+        self.assertIn("recorded no verdict", report.reasons[0])
+
+    def test_an_error_against_a_skipped_baseline_fails_the_gate(self):
+        report = compare(
+            baseline_of(self.BASE),
+            run_with([("a", PASS, 1.0, 1.0), ("gap", ERROR, 0.0, 1.0)]),
+        )
+        self.assertFalse(report.ok)
+        self.assertEqual([d.case_id for d in report.regressions], ["gap"])
+
+    def test_a_flaky_case_against_a_skipped_baseline_fails_the_gate(self):
+        """Flaky fails the gate everywhere else; excluding it here would leave
+        the same hole half open."""
+        report = compare(
+            baseline_of(self.BASE),
+            run_with([("a", PASS, 1.0, 1.0), ("gap", FLAKY, 0.67, 1.0)]),
+        )
+        self.assertFalse(report.ok)
+        self.assertEqual([d.case_id for d in report.regressions], ["gap"])
+
+    def test_it_survives_the_aggregate_guard_being_switched_off(self):
+        """The ratchet must carry this on its own. The mutation check taught
+        that a finding which only ever appears alongside the score guard is a
+        finding nobody has actually verified."""
+        report = compare(
+            baseline_of(self.BASE),
+            run_with([("a", PASS, 1.0, 1.0), ("gap", FAIL, 0.0, 1.0)]),
+            GateConfig(score_epsilon=1.0),
+        )
+        self.assertFalse(report.ok)
+        self.assertFalse([r for r in report.reasons if "score fell" in r])
+
+    def test_a_pass_against_a_skipped_baseline_is_not_a_regression(self):
+        """The correction must not overshoot: going from no verdict to passing
+        is the direction you want."""
+        report = compare(
+            baseline_of(self.BASE),
+            run_with([("a", PASS, 1.0, 1.0), ("gap", PASS, 1.0, 1.0)]),
+        )
+        self.assertTrue(report.ok)
+        self.assertEqual(report.regressions, [])
+        self.assertEqual([d.case_id for d in report.not_graded], ["gap"])
+
+    def test_a_case_ungraded_now_is_still_only_not_graded(self):
+        """The other direction is left alone deliberately. A case ungraded in
+        *this* run is refused by the run's own ungraded_rubrics count, which is
+        what --allow-ungraded consciously waives; it is not the gate's to
+        re-decide from the baseline side."""
+        report = compare(
+            baseline_of([("a", PASS, 1.0, 1.0), ("b", PASS, 1.0, 1.0)]),
+            run_with([("a", PASS, 1.0, 1.0), ("b", SKIPPED, 0.0, 1.0)]),
+        )
+        self.assertEqual([d.case_id for d in report.not_graded], ["b"])
+        self.assertEqual(report.regressions, [])

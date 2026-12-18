@@ -91,13 +91,23 @@ def render_run(run: RunResult, console: Console | None = None, verbose: bool = F
     if counts["skipped"]:
         parts.append(f"[dim]{counts['skipped']} not graded[/dim]")
 
+    graded = len(run.cases) - len(run.skipped)
+    # "score 1.000" on a run that graded 4 of 7 cases is true and misleading.
+    # The denominator belongs next to the number.
+    scope = "" if graded == len(run.cases) else f" [dim](over {graded} of {len(run.cases)} graded)[/dim]"
     summary = (
-        f"score [bold]{run.score:.3f}[/bold]   "
+        f"score [bold]{run.score:.3f}[/bold]{scope}   "
         + "  ".join(parts)
         + f"\n{run.samples} sample(s) per case  ·  {run.duration_s:.1f}s  ·  "
         f"{run.usage.requests} model call(s), {run.usage.cache_hits} from cache  ·  "
         f"{run.usage.input_tokens + run.usage.output_tokens} tokens"
     )
+    if run.ungraded_rubrics:
+        mode = "deterministic-only run" if run.deterministic_only else "no judge available"
+        summary += (
+            f"\n[yellow]{run.ungraded_rubrics} rubric(s) NOT GRADED ({mode}) -- "
+            f"those cases are not graded, not passed[/yellow]"
+        )
     if run.degraded:
         summary += f"\n[yellow]degraded: {run.degraded_reason}[/yellow]"
     if run.budget_exceeded:
@@ -141,8 +151,22 @@ def render_gate(report: GateReport, console: Console | None = None) -> None:
 def markdown_summary(run: RunResult, gate: GateReport | None = None) -> str:
     """A compact report for a CI job summary or a PR comment."""
     lines = [f"### tracebench · {run.suite_name}", ""]
-    status = "passed" if (gate is None or gate.ok) else "failed"
-    lines.append(f"**Gate {status}** — score `{run.score:.3f}`, {len(run.passed)}/{len(run.cases)} cases passing")
+    if gate is not None:
+        # Only a gate can report a gate. Saying "Gate passed" for a bare run
+        # produced "**Gate passed** - score 0.000, 0/1 cases passing", which is
+        # the exact false green this tool exists to prevent.
+        headline = "**Gate passed**" if gate.ok else "**Gate failed**"
+    else:
+        bad = len(run.failed) + len(run.errored) + len(run.flaky)
+        headline = "**No gate run** — " + ("all cases passing" if not bad else f"{bad} case(s) not passing")
+    graded = len(run.cases) - len(run.skipped)
+    scope = "" if graded == len(run.cases) else f" (over {graded} of {len(run.cases)} graded)"
+    lines.append(
+        f"{headline} — score `{run.score:.3f}`{scope}, {len(run.passed)}/{len(run.cases)} cases passing"
+    )
+    if run.ungraded_rubrics:
+        mode = "deterministic-only run" if run.deterministic_only else "no judge available"
+        lines.append(f"> {run.ungraded_rubrics} rubric(s) were NOT graded ({mode}); those cases are not graded, not passed.")
     if run.degraded:
         lines.append(f"> Degraded run: {run.degraded_reason}")
     lines.append("")
